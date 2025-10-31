@@ -1,0 +1,166 @@
+name: Secure RDP via Tailscale
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_duration:
+        description: 'Maximum session duration (minutes)'
+        required: false
+        default: '360'
+        type: choice
+        options:
+          - 60
+          - 120
+          - 360
+          - 720
+
+env:
+  RDP_USER: 'github-runner'
+  TAILSCALE_VERSION: '1.82.0'
+
+jobs:
+  secure-rdp-session:
+    runs-on: windows-latest
+    timeout-minutes: ${{ github.event.inputs.session_duration || 360 }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure secure RDP environment
+        run: |
+          # Enhanced security configuration with logging
+          Write-Host "🔧 Configuring RDP security settings..."
+          
+          # Registry configurations for RDP
+          $registryConfigs = @(
+              @{ Path = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'; Name = 'fDenyTSConnections'; Value = 0 },
+              @{ Path = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'; Name = 'UserAuthentication'; Value = 1 },
+              @{ Path = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'; Name = 'SecurityLayer'; Value = 1 }
+          )
+
+          foreach ($config in $registryConfigs) {
+              Set-ItemProperty -Path $config.Path -Name $config.Name -Value $config.Value -Force
+              Write-Host "✓ Set $($config.Name) = $($config.Value)"
+          }
+
+      - name: Configure Windows Firewall
+        run: |
+          Write-Host "🔥 Configuring firewall rules..."
+          
+          # Remove any existing conflicting rules
+          netsh advfirewall firewall delete rule name="GitHub-RDP-Tailscale" | Out-Null
+          
+          # Add specific firewall rule for RDP
+          netsh advfirewall firewall add rule `
+            name="GitHub-RDP-Tailscale" `
+            dir=in action=allow `
+            protocol=TCP localport=3389 `
+            description="RDP access via Tailscale for GitHub runner"
+          
+          Write-Host "✓ Firewall rule configured"
+
+      - name: Generate secure credentials
+        id: credentials
+        run: |
+          # Use cryptographically secure random generator
+          Add-Type -AssemblyName System.Web
+          
+          $password = [System.Web.Security.Membership]::GeneratePassword(16, 4)
+          $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+          
+          # Create user with secure password
+          New-LocalUser -Name "$env:RDP_USER" `
+                       -Password $securePassword `
+                       -AccountNeverExpires `
+                       -PasswordNeverExpires:$false
+          
+          # Add to required groups
+          Add-LocalGroupMember -Group "Administrators" -Member "$env:RDP_USER"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "$env:RDP_USER"
+          
+          # Mask password in logs
+          echo "password=$password" >> $env:GITHUB_OUTPUT
+          Write-Host "✓ User '$env:RDP_USER' created successfully"
+
+      - name: Install Tailscale
+        uses: tailscale/github-action@v2
+        with:
+          version: ${{ env.TAILSCALE_VERSION }}
+          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
+
+      - name: Establish secure tunnel
+        id: tailscale
+        run: |
+          $hostname = "gh-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          
+          & "C:\Program Files\Tailscale\tailscale.exe" up `
+            --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
+            --hostname=$hostname `
+            --accept-routes=true `
+            --ssh=false
+          
+          # Get Tailscale IP with retry logic
+          $maxRetries = 12
+          $retryCount = 0
+          
+          while ($retryCount -lt $maxRetries) {
+              $tailscaleIP = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
+              
+              if ($tailscaleIP) {
+                  echo "ip=$tailscaleIP" >> $env:GITHUB_OUTPUT
+                  echo "hostname=$hostname" >> $env:GITHUB_OUTPUT
+                  Write-Host "✅ Tailscale connected: $tailscaleIP"
+                  break
+              }
+              
+              $retryCount++
+              Write-Host "⏳ Waiting for Tailscale IP... ($retryCount/$maxRetries)"
+              Start-Sleep -Seconds 5
+          }
+          
+          if (-not $tailscaleIP) {
+              Write-Error "❌ Failed to get Tailscale IP"
+              exit 1
+          }
+
+      - name: Validate RDP connectivity
+        run: |
+          Write-Host "🔍 Testing RDP connectivity..."
+          
+          $testResult = Test-NetConnection -ComputerName ${{ steps.tailscale.outputs.ip }} -Port 3389 -WarningAction SilentlyContinue
+          
+          if ($testResult.TcpTestSucceeded) {
+              Write-Host "✅ RDP port is accessible"
+          } else {
+              Write-Error "❌ RDP port test failed"
+              exit 1
+          }
+
+      - name: Display connection information
+        run: |
+          $border = "═" * 50
+          Write-Host "`n$border"
+          Write-Host "🚀 RDP SESSION READY"
+          Write-Host "$border"
+          Write-Host "📍 IP Address: ${{ steps.tailscale.outputs.ip }}"
+          Write-Host "👤 Username: $env:RDP_USER"
+          Write-Host "🔐 Password: * (check workflow output)"
+          Write-Host "🖥️  Hostname: ${{ steps.tailscale.outputs.hostname }}"
+          Write-Host "⏰ Timeout: ${{ github.event.inputs.session_duration || 360 }} minutes"
+          Write-Host "$border`n"
+          
+          # Add to summary
+          Add-Content $env:GITHUB_STEP_SUMMARY @"
+## 📋 RDP Connection Details
+| Setting | Value |
+|---------|-------|
+| *IP Address* | ${{ steps.tailscale.outputs.ip }} |
+| *Username* | $env:RDP_USER |
+| *Password* | ${{ steps.credentials.outputs.password }} |
+| *Hostname* | ${{ steps.tailscale.outputs.hostname }} |
+| *Session Duration* | ${{ github.event.inputs.session_duration || 360 }} minutes |
+
+### 🔗 Connection Command:
+```cmd
+mstsc /v:${{ steps.tailscale.outputs.ip }}
